@@ -54,6 +54,7 @@ from .const import (
     VUE_DATA,
 )
 from .resilience import TolerantUpdateMethod, is_newer_sample
+from .usage import UsageFetcher
 
 apply_cognito_compat()
 
@@ -202,6 +203,16 @@ async def _async_first_refresh(coordinator: DataUpdateCoordinator) -> None:
         )
 
 
+async def _async_first_refresh_all(coordinators: list[DataUpdateCoordinator]) -> None:
+    """Run the first refreshes concurrently; raise the first failure once all ended."""
+    results = await asyncio.gather(
+        *(_async_first_refresh(c) for c in coordinators), return_exceptions=True
+    )
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+
+
 async def _async_wait_until_loaded(entry: ConfigEntry) -> None:
     """Platforms can only be forwarded once Home Assistant marked the entry loaded."""
     async with asyncio.timeout(LOADED_WAIT_TIMEOUT):
@@ -228,6 +239,7 @@ async def _async_connect(hass: HomeAssistant, entry: ConfigEntry) -> None:
     if SOLAR_INVERT in entry_data:
         INVERT_SOLAR = entry_data[SOLAR_INVERT]
     vue = PyEmVue()
+    fetcher = UsageFetcher(vue, _LOGGER)
     loop: asyncio.AbstractEventLoop = asyncio.get_event_loop()
     try:
         result: bool = await async_login_vue(loop, vue, entry_data)
@@ -295,7 +307,7 @@ async def _async_connect(hass: HomeAssistant, entry: ConfigEntry) -> None:
             This is the place to pre-process the data to lookup tables
             so entities can quickly look up their data.
             """
-            data: dict = await update_sensors(vue, [Scale.MINUTE.value])
+            data: dict = await update_sensors(vue, [Scale.MINUTE.value], fetcher)
             # store this, then have the daily sensors pull from it and integrate
             # then the daily can "true up" hourly (or more frequent) in case it's incorrect
             if data:
@@ -310,7 +322,7 @@ async def _async_connect(hass: HomeAssistant, entry: ConfigEntry) -> None:
             if not LAST_DAY_UPDATE or (now - LAST_DAY_UPDATE) > timedelta(minutes=15):
                 _LOGGER.info("Updating day sensors")
                 LAST_DAY_UPDATE = now
-                updated_day_data = await update_sensors(vue, [Scale.DAY.value])
+                updated_day_data = await update_sensors(vue, [Scale.DAY.value], fetcher)
                 apply_api_update_debounce(updated_day_data, LAST_DAY_DATA, "day")
                 LAST_DAY_DATA = updated_day_data
             else:
@@ -349,7 +361,7 @@ async def _async_connect(hass: HomeAssistant, entry: ConfigEntry) -> None:
             if not LAST_MONTH_UPDATE or (now - LAST_MONTH_UPDATE) > timedelta(minutes=30):
                 _LOGGER.info("Updating month sensors")
                 LAST_MONTH_UPDATE = now
-                updated_month_data = await update_sensors(vue, [Scale.MONTH.value])
+                updated_month_data = await update_sensors(vue, [Scale.MONTH.value], fetcher)
                 apply_api_update_debounce(
                     updated_month_data,
                     LAST_MONTH_DATA,
@@ -385,6 +397,7 @@ async def _async_connect(hass: HomeAssistant, entry: ConfigEntry) -> None:
                             LAST_MONTH_INTEGRATED_MINUTE[month_id] = timestamp
             return LAST_MONTH_DATA
 
+        first_refreshes: list[DataUpdateCoordinator] = []
         coordinator_1min = None
         retry_update_methods: dict[str, TolerantUpdateMethod] = {}
         if ENABLE_1M not in entry_data or entry_data[ENABLE_1M]:
@@ -396,6 +409,7 @@ async def _async_connect(hass: HomeAssistant, entry: ConfigEntry) -> None:
                 tolerated_failures=TOLERATED_UPDATE_FAILURES,
             )
             retry_update_methods["minute"] = minute_update_method
+            fetcher.on_retry[Scale.MINUTE.value] = minute_update_method.record_retry
             coordinator_1min = DataUpdateCoordinator(
                 hass,
                 _LOGGER,
@@ -406,8 +420,7 @@ async def _async_connect(hass: HomeAssistant, entry: ConfigEntry) -> None:
                 # Polling interval. Will only be polled if there are subscribers.
                 update_interval=timedelta(minutes=1),
             )
-            await _async_first_refresh(coordinator_1min)
-            _LOGGER.debug("1min Update data: %s", coordinator_1min.data)
+            first_refreshes.append(coordinator_1min)
         coordinator_1mon = None
         if ENABLE_1MON not in entry_data or entry_data[ENABLE_1MON]:
             monthly_update_method = TolerantUpdateMethod(
@@ -418,6 +431,7 @@ async def _async_connect(hass: HomeAssistant, entry: ConfigEntry) -> None:
                 tolerated_failures=TOLERATED_UPDATE_FAILURES,
             )
             retry_update_methods["monthly"] = monthly_update_method
+            fetcher.on_retry[Scale.MONTH.value] = monthly_update_method.record_retry
             coordinator_1mon = DataUpdateCoordinator(
                 hass,
                 _LOGGER,
@@ -428,8 +442,7 @@ async def _async_connect(hass: HomeAssistant, entry: ConfigEntry) -> None:
                 # Polling interval. Will only be polled if there are subscribers.
                 update_interval=timedelta(minutes=1),
             )
-            await _async_first_refresh(coordinator_1mon)
-            _LOGGER.debug("1mon Update data: %s", coordinator_1mon.data)
+            first_refreshes.append(coordinator_1mon)
 
         coordinator_day_sensor = None
         if ENABLE_1D not in entry_data or entry_data[ENABLE_1D]:
@@ -441,6 +454,7 @@ async def _async_connect(hass: HomeAssistant, entry: ConfigEntry) -> None:
                 tolerated_failures=TOLERATED_UPDATE_FAILURES,
             )
             retry_update_methods["daily"] = daily_update_method
+            fetcher.on_retry[Scale.DAY.value] = daily_update_method.record_retry
             coordinator_day_sensor = DataUpdateCoordinator(
                 hass,
                 _LOGGER,
@@ -451,7 +465,7 @@ async def _async_connect(hass: HomeAssistant, entry: ConfigEntry) -> None:
                 # Polling interval. Will only be polled if there are subscribers.
                 update_interval=timedelta(minutes=1),
             )
-            await _async_first_refresh(coordinator_day_sensor)
+            first_refreshes.append(coordinator_day_sensor)
 
         # Check if any devices have outlets or chargers
         has_controllable_devices = any(
@@ -488,7 +502,15 @@ async def _async_connect(hass: HomeAssistant, entry: ConfigEntry) -> None:
                 update_method=async_update_device_status,
                 update_interval=timedelta(minutes=1),
             )
-            await _async_first_refresh(coordinator_device_status)
+            first_refreshes.append(coordinator_device_status)
+
+        refresh_started = time.monotonic()
+        await _async_first_refresh_all(first_refreshes)
+        _LOGGER.info(
+            "Emporia Vue first data refresh of %d coordinator(s) took %.1f s",
+            len(first_refreshes),
+            time.monotonic() - refresh_started,
+        )
 
         # Setup custom services
         async def handle_set_charger_current(call) -> None:
@@ -640,8 +662,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return unload_ok
 
 
-async def update_sensors(vue: PyEmVue, scales: list[str]) -> dict:
+async def update_sensors(
+    vue: PyEmVue, scales: list[str], fetcher: UsageFetcher | None = None
+) -> dict:
     """Fetch data from API endpoint."""
+    fetcher = fetcher or UsageFetcher(vue, _LOGGER)
     try:
         # Note: asyncio.TimeoutError and aiohttp.ClientError are already
         # handled by the data update coordinator.
@@ -649,16 +674,14 @@ async def update_sensors(vue: PyEmVue, scales: list[str]) -> dict:
         loop: asyncio.AbstractEventLoop = asyncio.get_event_loop()
         for scale in scales:
             utcnow: datetime = datetime.now(UTC)
-            usage_dict: dict[int, VueUsageDevice] = await loop.run_in_executor(
-                None, vue.get_device_list_usage, DEVICE_GIDS, utcnow, scale
+            usage_dict: dict[int, VueUsageDevice] = await fetcher.fetch(
+                loop, DEVICE_GIDS, utcnow, scale
             )
             if not usage_dict:
                 _LOGGER.warning(
                     "No channels found during update for scale %s. Retrying", scale
                 )
-                usage_dict = await loop.run_in_executor(
-                    None, vue.get_device_list_usage, DEVICE_GIDS, utcnow, scale
-                )
+                usage_dict = await fetcher.fetch(loop, DEVICE_GIDS, utcnow, scale)
             if usage_dict:
                 flattened, data_time = flatten_usage_data(usage_dict, scale)
                 await parse_flattened_usage_data(
@@ -868,12 +891,28 @@ def fix_usage_sign(
     return usage
 
 
+_TZ_CACHE: dict[str, tzinfo] = {}
+
+
+async def async_get_tzinfo(tz_string: str) -> tzinfo | None:
+    """Resolve a time zone name once; later lookups don't touch the executor or disk.
+
+    ``dateutil.tz.gettz`` opens zoneinfo files, so it must stay off the event loop
+    (magico13/ha-emporia-vue#282). It was, but it was dispatched to the executor again for
+    every device and channel on every poll.
+    """
+    if (tz_info := _TZ_CACHE.get(tz_string)) is not None:
+        return tz_info
+    loop: asyncio.AbstractEventLoop = asyncio.get_event_loop()
+    tz_info = await loop.run_in_executor(None, dateutil.tz.gettz, tz_string)
+    if tz_info is not None:
+        _TZ_CACHE[tz_string] = tz_info
+    return tz_info
+
+
 async def change_time_to_local(time: datetime, tz_string: str) -> datetime:
     """Change the datetime to the provided timezone, if not already."""
-    loop: asyncio.AbstractEventLoop = asyncio.get_event_loop()
-    tz_info: tzinfo | None = await loop.run_in_executor(
-        None, dateutil.tz.gettz, tz_string
-    )
+    tz_info = await async_get_tzinfo(tz_string)
     if not time.tzinfo or time.tzinfo.utcoffset(time) is None:
         # unaware, assume it's already utc
         time = time.replace(tzinfo=UTC)

@@ -46,6 +46,8 @@ def fake_vue() -> MagicMock:
     """A PyEmVue stand-in with one device that has one channel."""
     device = VueDevice(gid=1, manId="m", modelNum="Vue2", firmwareVersion="1")
     device.device_name = "Main"
+    device.time_zone = "America/Los_Angeles"
+    device.billing_cycle_start_day = 1
     device.channels = [VueDeviceChannel(gid=1, name="Main", channelNum="1,2,3")]
     usage = VueUsageDevice(gid=1, timestamp=datetime.now(UTC))
     usage.channels = {
@@ -144,3 +146,67 @@ async def test_transient_failure_is_retried(hass, entry, monkeypatch):
         await hass.async_block_till_done(wait_background_tasks=True)
     assert len(attempts) == 3
     assert POWER_SENSOR in hass.states.async_entity_ids("sensor")
+
+
+async def test_first_refreshes_run_concurrently(hass, entry):
+    """Minute, monthly and daily first refreshes overlap instead of running in turn."""
+    import threading
+
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, ENABLE_1D: True, ENABLE_1MON: True}
+    )
+    lock = threading.Lock()
+    state = {"active": 0, "max": 0, "calls": 0}
+    vue = fake_vue()
+    usage = vue.get_device_list_usage.return_value
+
+    def slow_usage(*_args, **_kwargs):
+        with lock:
+            state["active"] += 1
+            state["calls"] += 1
+            state["max"] = max(state["max"], state["active"])
+        time.sleep(0.3)
+        with lock:
+            state["active"] -= 1
+        return usage
+
+    vue.get_device_list_usage.side_effect = slow_usage
+    with patch_login(), patch.object(emporia, "PyEmVue", return_value=vue):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        started = time.monotonic()
+        await hass.async_block_till_done(wait_background_tasks=True)
+        elapsed = time.monotonic() - started
+    assert state["calls"] == 3
+    assert state["max"] == 3
+    assert elapsed < 0.85  # three sequential 0.3 s calls would take 0.9 s+
+
+
+async def test_null_usage_retries_are_counted_in_the_sensor_data(hass, entry):
+    """A transient null channel is retried without blocking and shows in the counter."""
+    vue = fake_vue()
+    good = vue.get_device_list_usage.return_value
+    nulled = fake_vue().get_device_list_usage.return_value
+    nulled[1].channels["1,2,3"].usage = None
+    vue.get_device_list_usage.side_effect = [nulled, good]
+    with (
+        patch_login(),
+        patch.object(emporia, "PyEmVue", return_value=vue),
+        patch("custom_components.emporia_vue.usage._sleep") as sleep,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    sleep.assert_awaited_once_with(2.0)
+    method = hass.data[DOMAIN][entry.entry_id]["retry_update_methods"]["minute"]
+    assert method.data_retries == 1 and method.total_failures == 0
+    assert vue.get_device_list_usage.call_args.kwargs["max_retry_attempts"] == 1
+
+
+async def test_time_zone_lookup_is_resolved_once():
+    """#282: gettz opens files; resolve each zone once, not per device and poll."""
+    emporia._TZ_CACHE.clear()
+    with patch.object(emporia.dateutil.tz, "gettz", wraps=emporia.dateutil.tz.gettz) as g:
+        first = await emporia.change_time_to_local(datetime(2026, 12, 2, 12, tzinfo=UTC), "America/Los_Angeles")
+        second = await emporia.change_time_to_local(datetime(2026, 12, 2, 13, tzinfo=UTC), "America/Los_Angeles")
+    assert g.call_count == 1
+    assert (first.hour, second.hour) == (4, 5)
+    emporia._TZ_CACHE.clear()
