@@ -8,6 +8,18 @@ Data is pulled from the Emporia API using the [PyEmVue python module](https://gi
 
 ![ha_example](images/ha_example.png)
 
+> **Fork notes (weirded/ha-emporia-vue, `fast-startup`, 0.13.2)**
+> Fixes slow startup ([#490](https://github.com/magico13/ha-emporia-vue/issues/490)):
+> - Signing in, device discovery and the first data refresh now run in a background task
+>   tied to the config entry instead of inside `async_setup_entry`. Setup returns at once;
+>   sensors appear when the first data arrives. Failures retry with backoff (15 s doubling
+>   to 5 min); rejected credentials start Home Assistant's re-authentication.
+> - `cognito_compat.py` now also gives PyEmVue's Cognito client an unsigned configuration
+>   with short timeouts (no AWS-credential/IMDS probing, no 60 s connect timeout), one
+>   client and one JWKS download per process instead of one per sign-in step. It rebinds
+>   at runtime, so the `pyemvue==0.18.9` requirement is unchanged.
+> - The log shows `Emporia Vue login took N s` and `Emporia Vue is ready N s after setup started`.
+
 ## Installation with HACS
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-orange.svg?style=for-the-badge)](https://github.com/custom-components/hacs)
