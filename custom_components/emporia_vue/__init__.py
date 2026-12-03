@@ -53,6 +53,7 @@ from .const import (
     VUE_DATA,
 )
 from .resilience import TolerantUpdateMethod, is_newer_sample
+from .usage import UsageFetcher
 
 apply_cognito_compat()
 
@@ -166,6 +167,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if SOLAR_INVERT in entry_data:
         INVERT_SOLAR = entry_data[SOLAR_INVERT]
     vue = PyEmVue()
+    fetcher = UsageFetcher(vue, _LOGGER)
     loop: asyncio.AbstractEventLoop = asyncio.get_event_loop()
     try:
         result: bool = await async_login_vue(loop, vue, entry_data)
@@ -231,7 +233,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             This is the place to pre-process the data to lookup tables
             so entities can quickly look up their data.
             """
-            data: dict = await update_sensors(vue, [Scale.MINUTE.value])
+            data: dict = await update_sensors(vue, [Scale.MINUTE.value], fetcher)
             # store this, then have the daily sensors pull from it and integrate
             # then the daily can "true up" hourly (or more frequent) in case it's incorrect
             if data:
@@ -246,7 +248,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if not LAST_DAY_UPDATE or (now - LAST_DAY_UPDATE) > timedelta(minutes=15):
                 _LOGGER.info("Updating day sensors")
                 LAST_DAY_UPDATE = now
-                updated_day_data = await update_sensors(vue, [Scale.DAY.value])
+                updated_day_data = await update_sensors(vue, [Scale.DAY.value], fetcher)
                 apply_api_update_debounce(updated_day_data, LAST_DAY_DATA, "day")
                 LAST_DAY_DATA = updated_day_data
             else:
@@ -285,7 +287,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if not LAST_MONTH_UPDATE or (now - LAST_MONTH_UPDATE) > timedelta(minutes=30):
                 _LOGGER.info("Updating month sensors")
                 LAST_MONTH_UPDATE = now
-                updated_month_data = await update_sensors(vue, [Scale.MONTH.value])
+                updated_month_data = await update_sensors(vue, [Scale.MONTH.value], fetcher)
                 apply_api_update_debounce(
                     updated_month_data,
                     LAST_MONTH_DATA,
@@ -332,6 +334,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 tolerated_failures=TOLERATED_UPDATE_FAILURES,
             )
             retry_update_methods["minute"] = minute_update_method
+            fetcher.on_retry[Scale.MINUTE.value] = minute_update_method.record_retry
             coordinator_1min = DataUpdateCoordinator(
                 hass,
                 _LOGGER,
@@ -353,6 +356,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 tolerated_failures=TOLERATED_UPDATE_FAILURES,
             )
             retry_update_methods["monthly"] = monthly_update_method
+            fetcher.on_retry[Scale.MONTH.value] = monthly_update_method.record_retry
             coordinator_1mon = DataUpdateCoordinator(
                 hass,
                 _LOGGER,
@@ -375,6 +379,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 tolerated_failures=TOLERATED_UPDATE_FAILURES,
             )
             retry_update_methods["daily"] = daily_update_method
+            fetcher.on_retry[Scale.DAY.value] = daily_update_method.record_retry
             coordinator_day_sensor = DataUpdateCoordinator(
                 hass,
                 _LOGGER,
@@ -569,8 +574,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return unload_ok
 
 
-async def update_sensors(vue: PyEmVue, scales: list[str]) -> dict:
+async def update_sensors(
+    vue: PyEmVue, scales: list[str], fetcher: UsageFetcher | None = None
+) -> dict:
     """Fetch data from API endpoint."""
+    fetcher = fetcher or UsageFetcher(vue, _LOGGER)
     try:
         # Note: asyncio.TimeoutError and aiohttp.ClientError are already
         # handled by the data update coordinator.
@@ -578,16 +586,14 @@ async def update_sensors(vue: PyEmVue, scales: list[str]) -> dict:
         loop: asyncio.AbstractEventLoop = asyncio.get_event_loop()
         for scale in scales:
             utcnow: datetime = datetime.now(UTC)
-            usage_dict: dict[int, VueUsageDevice] = await loop.run_in_executor(
-                None, vue.get_device_list_usage, DEVICE_GIDS, utcnow, scale
+            usage_dict: dict[int, VueUsageDevice] = await fetcher.fetch(
+                loop, DEVICE_GIDS, utcnow, scale
             )
             if not usage_dict:
                 _LOGGER.warning(
                     "No channels found during update for scale %s. Retrying", scale
                 )
-                usage_dict = await loop.run_in_executor(
-                    None, vue.get_device_list_usage, DEVICE_GIDS, utcnow, scale
-                )
+                usage_dict = await fetcher.fetch(loop, DEVICE_GIDS, utcnow, scale)
             if usage_dict:
                 flattened, data_time = flatten_usage_data(usage_dict, scale)
                 await parse_flattened_usage_data(
