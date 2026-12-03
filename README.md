@@ -8,7 +8,7 @@ Data is pulled from the Emporia API using the [PyEmVue python module](https://gi
 
 ![ha_example](images/ha_example.png)
 
-> **Fork notes (weirded/ha-emporia-vue, `fast-startup`, 0.13.3)**
+> **Fork notes (weirded/ha-emporia-vue, `fast-startup`, 0.13.4)**
 > Fixes slow startup ([#490](https://github.com/magico13/ha-emporia-vue/issues/490)):
 > - Signing in, device discovery and the first data refresh now run in a background task
 >   tied to the config entry instead of inside `async_setup_entry`. Setup returns at once;
@@ -23,6 +23,7 @@ Data is pulled from the Emporia API using the [PyEmVue python module](https://gi
 >   channels that stay null while their device reports other values, and are counted in the
 >   "Emporia API Retries" sensor (`null_usage_retries` attribute).
 > - The three first data refreshes run concurrently; time zones are resolved once (#282).
+> - Channels that have never reported a numeric usage (for example MainsFromGrid / MainsToGrid on a Vue without solar) no longer get a 0.0 W entity.
 > - The log shows `Emporia Vue login took N s` and `Emporia Vue is ready N s after setup started`.
 
 ## Installation with HACS
