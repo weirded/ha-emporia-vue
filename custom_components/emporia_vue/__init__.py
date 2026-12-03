@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta, tzinfo
 from functools import partial
 import logging
 import re
+import time
 from typing import Any
 
 import dateutil.relativedelta
@@ -24,7 +25,7 @@ from pyemvue.enums import Scale
 import requests
 import voluptuous as vol
 
-from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry
+from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import (
@@ -148,8 +149,79 @@ async def async_login_vue(
     )
 
 
+CONNECT_RETRY_INITIAL_DELAY = 15
+CONNECT_RETRY_MAX_DELAY = 300
+LOADED_WAIT_TIMEOUT = 60
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Set up Emporia Vue from a config entry."""
+    """Set up Emporia Vue without holding up Home Assistant's startup.
+
+    Signing in to Emporia (Cognito), discovering devices and the first data refresh
+    are network round trips that used to run inside this call and keep the whole
+    bootstrap waiting (about 100 s on one install, minutes on others). They now run
+    in a background task tied to the config entry; the platforms are forwarded as
+    soon as the first data is in, so entities appear shortly after startup.
+    """
+    hass.data.setdefault(DOMAIN, {})
+    entry.async_create_background_task(
+        hass,
+        _async_connect_with_retry(hass, entry),
+        name=f"emporia_vue connect {entry.entry_id}",
+    )
+    return True
+
+
+async def _async_connect_with_retry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Connect, retrying with backoff; start re-auth if the credentials are bad."""
+    delay = CONNECT_RETRY_INITIAL_DELAY
+    while True:
+        try:
+            await _async_connect(hass, entry)
+            return
+        except ConfigEntryAuthFailed as err:
+            _LOGGER.error("Emporia Vue authentication failed: %s", err)
+            entry.async_start_reauth(hass)
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            _LOGGER.warning(
+                "Emporia Vue is not ready (%s); retrying in %s s", err, delay
+            )
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, CONNECT_RETRY_MAX_DELAY)
+
+
+async def _async_first_refresh(coordinator: DataUpdateCoordinator) -> None:
+    """First refresh outside of config entry setup (so no ConfigEntryNotReady)."""
+    await coordinator.async_refresh()
+    if not coordinator.last_update_success:
+        raise ConfigEntryNotReady(
+            f"First refresh of {coordinator.name} failed: {coordinator.last_exception}"
+        )
+
+
+async def _async_first_refresh_all(coordinators: list[DataUpdateCoordinator]) -> None:
+    """Run the first refreshes concurrently; raise the first failure once all ended."""
+    results = await asyncio.gather(
+        *(_async_first_refresh(c) for c in coordinators), return_exceptions=True
+    )
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+
+
+async def _async_wait_until_loaded(entry: ConfigEntry) -> None:
+    """Platforms can only be forwarded once Home Assistant marked the entry loaded."""
+    async with asyncio.timeout(LOADED_WAIT_TIMEOUT):
+        while entry.state is not ConfigEntryState.LOADED:
+            await asyncio.sleep(0.05)
+
+
+async def _async_connect(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Log in, discover devices, do the first refresh and set up the platforms."""
+    started = time.monotonic()
     global DEVICE_GIDS
     global DEVICE_INFORMATION
     global INVERT_SOLAR
@@ -169,6 +241,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     loop: asyncio.AbstractEventLoop = asyncio.get_event_loop()
     try:
         result: bool = await async_login_vue(loop, vue, entry_data)
+        login_done = time.monotonic()
+        _LOGGER.info("Emporia Vue login took %.1f s", login_done - started)
         if not result:
             _LOGGER.error("Failed to login to Emporia Vue")
             raise ConfigEntryAuthFailed("Failed to login to Emporia Vue")
@@ -321,6 +395,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             LAST_MONTH_INTEGRATED_MINUTE[month_id] = timestamp
             return LAST_MONTH_DATA
 
+        first_refreshes: list[DataUpdateCoordinator] = []
         coordinator_1min = None
         retry_update_methods: dict[str, TolerantUpdateMethod] = {}
         if ENABLE_1M not in entry_data or entry_data[ENABLE_1M]:
@@ -335,14 +410,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             coordinator_1min = DataUpdateCoordinator(
                 hass,
                 _LOGGER,
+                config_entry=entry,
                 # Name of the data. For logging purposes.
                 name="minute telemetry",
                 update_method=minute_update_method,
                 # Polling interval. Will only be polled if there are subscribers.
                 update_interval=timedelta(minutes=1),
             )
-            await coordinator_1min.async_config_entry_first_refresh()
-            _LOGGER.debug("1min Update data: %s", coordinator_1min.data)
+            first_refreshes.append(coordinator_1min)
         coordinator_1mon = None
         if ENABLE_1MON not in entry_data or entry_data[ENABLE_1MON]:
             monthly_update_method = TolerantUpdateMethod(
@@ -356,14 +431,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             coordinator_1mon = DataUpdateCoordinator(
                 hass,
                 _LOGGER,
+                config_entry=entry,
                 # Name of the data. For logging purposes.
                 name="monthly telemetry",
                 update_method=monthly_update_method,
                 # Polling interval. Will only be polled if there are subscribers.
                 update_interval=timedelta(minutes=1),
             )
-            await coordinator_1mon.async_config_entry_first_refresh()
-            _LOGGER.debug("1mon Update data: %s", coordinator_1mon.data)
+            first_refreshes.append(coordinator_1mon)
 
         coordinator_day_sensor = None
         if ENABLE_1D not in entry_data or entry_data[ENABLE_1D]:
@@ -378,13 +453,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             coordinator_day_sensor = DataUpdateCoordinator(
                 hass,
                 _LOGGER,
+                config_entry=entry,
                 # Name of the data. For logging purposes.
                 name="daily telemetry",
                 update_method=daily_update_method,
                 # Polling interval. Will only be polled if there are subscribers.
                 update_interval=timedelta(minutes=1),
             )
-            await coordinator_day_sensor.async_config_entry_first_refresh()
+            first_refreshes.append(coordinator_day_sensor)
 
         # Check if any devices have outlets or chargers
         has_controllable_devices = any(
@@ -416,11 +492,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             coordinator_device_status = DataUpdateCoordinator(
                 hass,
                 _LOGGER,
+                config_entry=entry,
                 name="device_status",
                 update_method=async_update_device_status,
                 update_interval=timedelta(minutes=1),
             )
-            await coordinator_device_status.async_config_entry_first_refresh()
+            first_refreshes.append(coordinator_device_status)
+
+        refresh_started = time.monotonic()
+        await _async_first_refresh_all(first_refreshes)
+        _LOGGER.info(
+            "Emporia Vue first data refresh of %d coordinator(s) took %.1f s",
+            len(first_refreshes),
+            time.monotonic() - refresh_started,
+        )
 
         # Setup custom services
         async def handle_set_charger_current(call) -> None:
@@ -545,12 +630,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     }
 
     try:
+        await _async_wait_until_loaded(entry)
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     except Exception as err:
         _LOGGER.warning("Error setting up platforms: %s", err)
         raise ConfigEntryNotReady(f"Error setting up platforms: {err}") from err
 
-    return True
+    _LOGGER.info(
+        "Emporia Vue is ready %.1f s after setup started", time.monotonic() - started
+    )
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -564,7 +652,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
     )
     if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id)
+        hass.data[DOMAIN].pop(entry.entry_id, None)
 
     return unload_ok
 
@@ -797,12 +885,28 @@ def fix_usage_sign(
     return usage
 
 
+_TZ_CACHE: dict[str, tzinfo] = {}
+
+
+async def async_get_tzinfo(tz_string: str) -> tzinfo | None:
+    """Resolve a time zone name once; later lookups don't touch the executor or disk.
+
+    ``dateutil.tz.gettz`` opens zoneinfo files, so it must stay off the event loop
+    (magico13/ha-emporia-vue#282). It was, but it was dispatched to the executor again for
+    every device and channel on every poll.
+    """
+    if (tz_info := _TZ_CACHE.get(tz_string)) is not None:
+        return tz_info
+    loop: asyncio.AbstractEventLoop = asyncio.get_event_loop()
+    tz_info = await loop.run_in_executor(None, dateutil.tz.gettz, tz_string)
+    if tz_info is not None:
+        _TZ_CACHE[tz_string] = tz_info
+    return tz_info
+
+
 async def change_time_to_local(time: datetime, tz_string: str) -> datetime:
     """Change the datetime to the provided timezone, if not already."""
-    loop: asyncio.AbstractEventLoop = asyncio.get_event_loop()
-    tz_info: tzinfo | None = await loop.run_in_executor(
-        None, dateutil.tz.gettz, tz_string
-    )
+    tz_info = await async_get_tzinfo(tz_string)
     if not time.tzinfo or time.tzinfo.utcoffset(time) is None:
         # unaware, assume it's already utc
         time = time.replace(tzinfo=UTC)
